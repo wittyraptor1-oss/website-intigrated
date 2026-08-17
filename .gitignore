@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+# Local donation ledger (server/store.js) — contains donor PII, never commit.
+data/
+
+# Claude Code local tooling config (machine-specific, not project config).
+.claude/settings.local.json

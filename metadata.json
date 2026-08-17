@@ -1,0 +1,6 @@
+{
+  "name": "Patidar Foundation",
+  "description": "A premium, fully responsive, and SEO-optimized website for Patidar Foundation, an NGO based in Ahmedabad, Gujarat, India, dedicated entirely to providing sustenance food kits to hungry people who cannot afford them.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
