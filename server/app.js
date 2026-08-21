@@ -10,37 +10,16 @@
 
 import 'dotenv/config';
 import express from 'express';
-import crypto from 'crypto';
-import Razorpay from 'razorpay';
 import nodemailer from 'nodemailer';
-import { upsertDonation } from './store.js';
+import { recordDonationPledge } from './store.js';
 
 const MIN_DONATION_INR = 10;
 const MAX_DONATION_INR = 1000000;
 
-const keyId = process.env.RAZORPAY_KEY_ID;
-const keySecret = process.env.RAZORPAY_KEY_SECRET;
-
-// Report which half of the credential pair is missing without ever logging
-// the values themselves, so a misconfigured KEY_ID vs. a misconfigured
-// KEY_SECRET aren't indistinguishable from the server logs.
-if (!keyId && !keySecret) {
-  console.warn('[razorpay] RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET are both missing from .env. Donations are disabled.');
-} else if (!keyId) {
-  console.warn('[razorpay] RAZORPAY_KEY_ID is missing from .env (RAZORPAY_KEY_SECRET is set). Donations are disabled.');
-} else if (!keySecret) {
-  console.warn('[razorpay] RAZORPAY_KEY_SECRET is missing from .env (RAZORPAY_KEY_ID is set). Donations are disabled.');
-}
-
-const razorpay = keyId && keySecret ? new Razorpay({ key_id: keyId, key_secret: keySecret }) : null;
-
-const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
-if (!webhookSecret) {
-  console.warn(
-    '[razorpay] RAZORPAY_WEBHOOK_SECRET is not set. Configure the same secret in the ' +
-      'Razorpay Dashboard webhook settings and in .env to enable async payment confirmation.',
-  );
-}
+// Donations are paid directly via UPI QR / bank transfer (see /donate), so
+// no payment-gateway credentials are required here.
+const UPI_ID = process.env.UPI_ID || 'MSPATIDARFOUNDATION.eazypay@icici';
+const UPI_PAYEE_NAME = process.env.UPI_PAYEE_NAME || 'Patidar Foundation';
 
 const smtpUser = process.env.SMTP_USER;
 const smtpAppPassword = process.env.SMTP_APP_PASSWORD;
@@ -81,87 +60,29 @@ const app = express();
 // without ever risking a secret ending up in a response body or log.
 app.get('/api/config/status', (_req, res) => {
   res.json({
-    razorpayKeyIdConfigured: Boolean(keyId),
-    razorpaySecretConfigured: Boolean(keySecret),
-    razorpayWebhookSecretConfigured: Boolean(webhookSecret),
+    upiConfigured: Boolean(UPI_ID),
     smtpConfigured: Boolean(smtpUser && smtpAppPassword),
   });
 });
 
-// Razorpay webhook: must read the raw request body (not JSON-parsed) because
-// the signature is computed over the exact bytes Razorpay sent. Registered
-// before the global express.json() below so this route never gets its body
-// pre-parsed. Confirms payments asynchronously even if the browser closes
-// before the client-side /verify call completes.
-app.post('/api/webhooks/razorpay', express.raw({ type: 'application/json' }), (req, res) => {
-  if (!webhookSecret) {
-    return res.status(503).json({ error: 'Webhook secret is not configured on the server yet.' });
-  }
-
-  const signature = req.headers['x-razorpay-signature'];
-  if (!signature) {
-    return res.status(400).json({ error: 'Missing webhook signature.' });
-  }
-
-  const expectedSignature = crypto.createHmac('sha256', webhookSecret).update(req.body).digest('hex');
-
-  const isValid =
-    expectedSignature.length === signature.length &&
-    crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(signature));
-
-  if (!isValid) {
-    return res.status(400).json({ error: 'Invalid webhook signature.' });
-  }
-
-  // Acknowledge receipt immediately; Razorpay retries on non-2xx responses,
-  // so processing errors below are logged but still answered with 200 once
-  // the signature itself is confirmed authentic.
-  let event;
-  try {
-    event = JSON.parse(req.body.toString('utf8'));
-  } catch (err) {
-    console.error('[razorpay webhook] could not parse payload:', err);
-    return res.status(200).json({ received: true });
-  }
-
-  try {
-    const payment = event?.payload?.payment?.entity;
-    if (payment?.id) {
-      const { record, wasNew } = upsertDonation({
-        razorpayOrderId: payment.order_id || null,
-        razorpayPaymentId: payment.id,
-        status: event.event === 'payment.captured' ? 'captured' : payment.status,
-        amount: typeof payment.amount === 'number' ? payment.amount / 100 : null,
-        currency: payment.currency || 'INR',
-        donorName: payment.notes?.name || '',
-        donorEmail: payment.email || payment.notes?.email || '',
-        donorPhone: payment.contact || payment.notes?.phone || '',
-        failureReason: event.event === 'payment.failed' ? payment.error_description || null : null,
-        source: 'webhook',
-        webhookEvent: event.event,
-      });
-      console.log(`[razorpay webhook] ${event.event} for ${payment.id} (${wasNew ? 'new' : 'duplicate delivery'})`);
-      void record;
-    }
-  } catch (err) {
-    console.error('[razorpay webhook] failed to persist donation record:', err);
-  }
-
-  res.status(200).json({ received: true });
-});
-
 app.use(express.json());
 
-// Create a Razorpay order for the requested donation amount.
-app.post('/api/donations/order', async (req, res) => {
-  if (!razorpay) {
-    return res.status(503).json({ error: 'Payment gateway is not configured on the server yet.' });
-  }
+// Hand back the UPI payee details so the client can build the "Scan & Pay"
+// QR code / deep link without hardcoding them in two places.
+app.get('/api/donations/upi-details', (_req, res) => {
+  res.json({ upiId: UPI_ID, payeeName: UPI_PAYEE_NAME, minAmount: MIN_DONATION_INR, maxAmount: MAX_DONATION_INR });
+});
 
+// Donations are paid directly to the foundation's bank account via the UPI
+// QR code / deep link rendered on the client — there is no payment gateway
+// in the loop, so nothing here processes money. This just records the
+// donor's self-reported pledge and emails the office so they can match the
+// incoming bank transfer and send an 80G receipt.
+app.post('/api/donations/pledge', async (req, res) => {
   const amountInr = Number(req.body?.amount);
-  const name = String(req.body?.name || '').slice(0, 200);
-  const email = String(req.body?.email || '').slice(0, 200);
-  const phone = String(req.body?.phone || '').slice(0, 20);
+  const name = String(req.body?.name || '').trim().slice(0, 200);
+  const email = String(req.body?.email || '').trim().slice(0, 200);
+  const phone = String(req.body?.phone || '').trim().slice(0, 20);
 
   if (!Number.isFinite(amountInr) || !Number.isInteger(amountInr)) {
     return res.status(400).json({ error: 'A whole-number donation amount is required.' });
@@ -171,76 +92,38 @@ app.post('/api/donations/order', async (req, res) => {
       error: `Donation amount must be between ₹${MIN_DONATION_INR} and ₹${MAX_DONATION_INR}.`,
     });
   }
+  if (!name || !email || !phone) {
+    return res.status(400).json({ error: 'Please fill in your name, email, and phone number.' });
+  }
+  if (!EMAIL_RE.test(email)) {
+    return res.status(400).json({ error: 'Please provide a valid email address.' });
+  }
+
+  const pledge = recordDonationPledge({ amount: amountInr, currency: 'INR', donorName: name, donorEmail: email, donorPhone: phone });
 
   try {
-    const order = await razorpay.orders.create({
-      amount: amountInr * 100, // paise
-      currency: 'INR',
-      receipt: `pf_${Date.now()}`,
-      notes: { name, email, phone },
-    });
-
-    res.json({
-      orderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
-      keyId,
-    });
-  } catch (err) {
-    console.error('[razorpay] order creation failed:', err);
-    res.status(502).json({ error: 'Could not start the payment. Please try again shortly.' });
-  }
-});
-
-// Verify the payment signature Razorpay Checkout returns after a successful charge.
-app.post('/api/donations/verify', async (req, res) => {
-  if (!razorpay || !keySecret) {
-    return res.status(503).json({ error: 'Payment gateway is not configured on the server yet.' });
-  }
-
-  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
-
-  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-    return res.status(400).json({ verified: false, error: 'Missing payment verification fields.' });
-  }
-
-  const expectedSignature = crypto
-    .createHmac('sha256', keySecret)
-    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-    .digest('hex');
-
-  const isValid =
-    expectedSignature.length === razorpay_signature.length &&
-    crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(razorpay_signature));
-
-  if (!isValid) {
-    return res.status(400).json({ verified: false, error: 'Payment signature could not be verified.' });
-  }
-
-  // Persist the donation record, deduped by payment id so this call and the
-  // async webhook can never create two entries for the same payment. The
-  // amount/currency/status are re-fetched from Razorpay directly rather than
-  // trusted from the client.
-  try {
-    const payment = await razorpay.payments.fetch(razorpay_payment_id);
-    upsertDonation({
-      razorpayOrderId: razorpay_order_id,
-      razorpayPaymentId: razorpay_payment_id,
-      status: payment.status,
-      amount: typeof payment.amount === 'number' ? payment.amount / 100 : null,
-      currency: payment.currency || 'INR',
-      donorName: payment.notes?.name || '',
-      donorEmail: payment.email || payment.notes?.email || '',
-      donorPhone: payment.contact || payment.notes?.phone || '',
-      source: 'client-verify',
+    await sendNotificationEmail({
+      subject: `New UPI Donation Pledge - ₹${amountInr.toLocaleString('en-IN')} from ${name}`,
+      text: [
+        'A donor reported completing a UPI payment on the Patidar Foundation website.',
+        `Reference: ${pledge.referenceId}`,
+        '',
+        `Amount: ₹${amountInr.toLocaleString('en-IN')}`,
+        `Donor Name: ${name}`,
+        `Email Address: ${email}`,
+        `Contact Number: ${phone}`,
+        '',
+        `Please confirm the matching credit to ${UPI_ID} / the foundation's bank account before issuing the 80G receipt.`,
+      ].join('\n'),
+      replyTo: email,
     });
   } catch (err) {
-    // Signature is already confirmed valid at this point, so still tell the
-    // donor their payment succeeded; the webhook will backfill the record.
-    console.error('[razorpay] failed to persist donation after verification:', err);
+    // The pledge is already saved to disk; email is best-effort so the donor
+    // still gets a confirmation even if SMTP isn't configured yet.
+    console.error('[mail] donation pledge notification email failed:', err);
   }
 
-  res.json({ verified: true, paymentId: razorpay_payment_id, orderId: razorpay_order_id });
+  res.json({ success: true, referenceId: pledge.referenceId });
 });
 
 // Simple field validators shared by the volunteer and contact endpoints.

@@ -16,16 +16,16 @@ View your app in AI Studio: https://ai.studio/apps/e3b9ac6b-82c7-47ec-8c91-6e44b
 1. Install dependencies:
    `npm install`
 2. Copy `.env.example` to `.env` (the server reads `.env` via `dotenv/config`) and fill in:
-   - `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` — from the [Razorpay dashboard](https://dashboard.razorpay.com/app/keys) (use Test keys for development). Required for the donation flow.
-   - `SMTP_USER` / `SMTP_APP_PASSWORD` — a Gmail account + [App Password](https://myaccount.google.com/apppasswords) used to send volunteer-application and contact-form notifications. `MAIL_TO` is the inbox that receives them (defaults to patidarfoundation1@gmail.com).
+   - `UPI_ID` / `UPI_PAYEE_NAME` — optional overrides for the foundation's UPI VPA used in the donation QR code (defaults to `MSPATIDARFOUNDATION.eazypay@icici`). No payment-gateway account is needed.
+   - `SMTP_USER` / `SMTP_APP_PASSWORD` — a Gmail account + [App Password](https://myaccount.google.com/apppasswords) used to send volunteer-application, contact-form, and donation-pledge notifications. `MAIL_TO` is the inbox that receives them (defaults to patidarfoundation1@gmail.com).
    - `GEMINI_API_KEY` if you use the Gemini-powered features.
 3. Run the app (starts the Vite dev server on :3000 and the API on :8787 together):
    `npm run dev`
 
-## Donations / Razorpay
+## Donations / UPI Scan & Pay
 
-The "Donate" section on the homepage collects the donor's name, email, phone and amount, then opens Razorpay's hosted Checkout. Payments are created and verified server-side in [`server/index.js`](server/index.js) — the secret key never reaches the browser. In production, run `npm run build` then `npm start`, which serves the built site and the API from the same Express process.
+The "Donate" section on the homepage collects the donor's name, email, phone and amount, then renders a UPI QR code (generated client-side in [`src/donation-qr.ts`](src/donation-qr.ts) with the `qrcode` package) encoding a `upi://pay` deep link to the foundation's bank account — no payment gateway, no processing fees, funds land directly in the account. On mobile, donors get a "Pay in UPI App Instead" button that opens Google Pay / PhonePe / Paytm / BHIM directly. There is no way to verify a UPI transfer from the browser, so after paying the donor clicks "I've Completed the Payment", which POSTs to `/api/donations/pledge` in [`server/app.js`](server/app.js): it saves a pledge record ([`server/store.js`](server/store.js)) and emails the office so they can match the incoming bank credit and send the 80G receipt.
 
 ## Volunteer & contact notifications
 
-Submitting the "Become a Volunteer" or "Send Us a Message" forms POSTs to `/api/volunteers/apply` / `/api/contact` in [`server/index.js`](server/index.js), which emails the details to `MAIL_TO` (patidarfoundation1@gmail.com by default) via Gmail SMTP, with the submitter set as the reply-to address. Nothing is sent until `SMTP_USER` / `SMTP_APP_PASSWORD` are configured.
+Submitting the "Become a Volunteer" or "Send Us a Message" forms POSTs to `/api/volunteers/apply` / `/api/contact` in [`server/app.js`](server/app.js), which emails the details to `MAIL_TO` (patidarfoundation1@gmail.com by default) via Gmail SMTP, with the submitter set as the reply-to address. Nothing is sent until `SMTP_USER` / `SMTP_APP_PASSWORD` are configured.
