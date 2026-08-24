@@ -3,22 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Minimal file-backed donation pledge ledger. The project has no database,
-// so this keeps a JSON array on disk instead of adding a new dependency.
-// Donations are paid directly to the foundation's bank account via UPI QR
-// (see /donate), so these records are self-reported "I've paid" pledges the
-// office uses to match incoming bank transfers and send 80G receipts.
+// Minimal file-backed donation ledger. The project has no database, so this
+// keeps a JSON array on disk instead of adding a new dependency. Records are
+// deduped by Razorpay payment id so the client-side /verify call and the
+// async webhook can never create two entries for the same payment.
 //
 // Serverless hosts (Vercel, Netlify Functions) run with a read-only
 // filesystem and no state shared between invocations, so persistence here
-// is best-effort only — the office's real source of truth is the pledge
-// notification email sent alongside recordDonationPledge() in server/app.js.
-// Failures to read/write are swallowed rather than thrown so a donor's
-// confirmation never 500s just because the disk isn't writable.
+// is best-effort only — Razorpay's own dashboard is the real source of
+// truth for payment status. Failures to read/write are swallowed rather
+// than thrown so a donor's confirmation never 500s just because the disk
+// isn't writable.
 
 import fs from 'fs';
 import path from 'path';
-import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -29,7 +27,7 @@ let warnedReadOnly = false;
 function warnReadOnlyOnce(err) {
   if (warnedReadOnly) return;
   warnedReadOnly = true;
-  console.warn('[store] donations.json is not persistable in this environment (read-only filesystem?). Pledge emails still send. Details:', err.message);
+  console.warn('[store] donations.json is not persistable in this environment (read-only filesystem?). Razorpay Dashboard remains the source of truth. Details:', err.message);
 }
 
 function readDonations() {
@@ -51,19 +49,30 @@ function writeDonations(list) {
   }
 }
 
-// Append a new donation pledge and return the stored record (with its
-// generated reference id and timestamp). Always succeeds, even if the
-// on-disk ledger can't be written in this environment.
-export function recordDonationPledge(record) {
-  const stored = {
-    referenceId: `PF-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-    ...record,
-    createdAt: new Date().toISOString(),
-  };
+// Insert or update a donation record, deduped by Razorpay payment id.
+// Returns the stored record plus whether it was newly created (useful for
+// telling a duplicate webhook delivery apart from a genuinely new payment).
+export function upsertDonation(record) {
   const donations = readDonations();
-  donations.push(stored);
+  const idx = record.razorpayPaymentId
+    ? donations.findIndex((d) => d.razorpayPaymentId === record.razorpayPaymentId)
+    : -1;
+
+  const stored = {
+    ...(idx >= 0 ? donations[idx] : {}),
+    ...record,
+    updatedAt: new Date().toISOString(),
+    createdAt: idx >= 0 ? donations[idx].createdAt : new Date().toISOString(),
+  };
+
+  const wasNew = idx < 0;
+  if (idx >= 0) {
+    donations[idx] = stored;
+  } else {
+    donations.push(stored);
+  }
   writeDonations(donations);
-  return stored;
+  return { record: stored, wasNew };
 }
 
 export function listDonations() {

@@ -2768,27 +2768,14 @@
               </div>
 
               <button type="submit" class="btn btn-accent btn-primary" id="openDonationSubmitBtn" style="padding:16px; width:100%;">
-                Generate UPI QR to Pay
+                Proceed to Secure Payment
               </button>
               <p id="donationError" style="display:none; color:#dc2626; font-size:0.8rem; margin-top:10px; text-align:center;"></p>
               <p style="font-size:0.75rem; color:var(--text-muted); margin-top:12px; text-align:center; display:flex; align-items:center; justify-content:center; gap:6px;">
                 <svg style="width:14px; height:14px; fill:currentColor;" viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg>
-                Paid directly to our bank account — no gateway fees
+                Secured by Razorpay
               </p>
             </form>
-
-            <!-- UPI Scan & Pay Panel: rendered client-side by src/donation-qr.ts once the form above is submitted -->
-            <div id="upiQrPanel" style="display:none; margin-top:22px; padding-top:22px; border-top:1px solid var(--border-color); text-align:center;">
-              <p id="upiQrAmountLabel" style="font-weight:600; color:var(--primary-dark); margin-bottom:14px;">Scan with any UPI app to pay</p>
-              <canvas id="upiQrCanvas" width="220" height="220" style="margin:0 auto; display:block; border-radius:var(--radius-sm); box-shadow:0 4px 15px rgba(0,0,0,0.08);"></canvas>
-              <p style="font-size:0.8rem; margin-top:12px;">Google Pay, PhonePe, Paytm, BHIM &amp; all UPI apps supported</p>
-              <a id="upiPayAppLink" href="#" class="btn btn-outline" style="width:100%; margin-top:8px; display:none;">
-                Pay in UPI App Instead
-              </a>
-              <button type="button" id="upiConfirmPaidBtn" class="btn btn-primary" style="width:100%; margin-top:14px;">
-                I've Completed the Payment
-              </button>
-            </div>
           </div>
         </div>
       </div>
@@ -3123,8 +3110,7 @@
     </div>
   </div>
 
-  <!-- UPI Scan & Pay QR generation (no payment gateway) -->
-  <script type="module" src="/src/donation-qr.ts"></script>
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 
   <!-- Vanilla Production JavaScript Logic (Modals, Gallery filters, Dynamic calculations, Success slider) -->
   <script>
@@ -3458,9 +3444,120 @@
       }
     });
 
-    // 4b. UPI SCAN & PAY DONATION FLOW — handled by src/donation-qr.ts (renders
-    // the QR code and posts the post-payment pledge notification), which reuses
-    // #donationForm / #calcInput / showFeedbackPopup defined in this file.
+    // 4b. RAZORPAY DONATION CHECKOUT
+    const donationForm = document.getElementById('donationForm');
+    const donationSubmitBtn = document.getElementById('openDonationSubmitBtn');
+    const donationErrorEl = document.getElementById('donationError');
+
+    function setDonationError(message) {
+      if (!message) {
+        donationErrorEl.style.display = 'none';
+        donationErrorEl.textContent = '';
+        return;
+      }
+      donationErrorEl.textContent = message;
+      donationErrorEl.style.display = 'block';
+    }
+
+    function setDonationLoading(isLoading) {
+      donationSubmitBtn.disabled = isLoading;
+      donationSubmitBtn.textContent = isLoading ? 'Starting secure payment…' : 'Proceed to Secure Payment';
+    }
+
+    donationForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      setDonationError(null);
+
+      if (typeof Razorpay === 'undefined') {
+        setDonationError('Payment SDK failed to load. Please check your connection and try again.');
+        return;
+      }
+
+      const parsedAmount = parseInt(calcInput.value, 10);
+      if (!Number.isFinite(parsedAmount) || parsedAmount < 10) {
+        setDonationError('Please enter a valid donation amount (minimum ₹10).');
+        return;
+      }
+
+      const donorName = document.getElementById('donorName').value.trim();
+      const donorEmail = document.getElementById('donorEmail').value.trim();
+      const donorPhone = document.getElementById('donorPhone').value.trim();
+
+      if (!donorName || !donorEmail || !donorPhone) {
+        setDonationError('Please fill in your name, email, and phone number.');
+        return;
+      }
+
+      setDonationLoading(true);
+
+      try {
+        // 1. Ask our server to open a Razorpay order (server holds the secret key).
+        const orderRes = await fetch('/api/donations/order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amount: parsedAmount, name: donorName, email: donorEmail, phone: donorPhone }),
+        });
+        const orderData = await orderRes.json();
+        if (!orderRes.ok) {
+          throw new Error(orderData.error || 'Could not start the payment.');
+        }
+
+        // 2. Launch Razorpay's hosted Checkout (cards, UPI, netbanking, wallets).
+        const rzp = new Razorpay({
+          key: orderData.keyId,
+          amount: orderData.amount,
+          currency: orderData.currency,
+          order_id: orderData.orderId,
+          name: 'Patidar Foundation',
+          description: 'Donation towards sustenance food kits',
+          image: window.location.origin + '/logo.jpg',
+          prefill: { name: donorName, email: donorEmail, contact: donorPhone },
+          theme: { color: '#59258c' },
+          handler: async function (response) {
+            // 3. Verify the payment signature on our server before treating it as successful.
+            setDonationLoading(true);
+            try {
+              const verifyRes = await fetch('/api/donations/verify', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(response),
+              });
+              const verifyData = await verifyRes.json();
+              if (!verifyRes.ok || !verifyData.verified) {
+                throw new Error(verifyData.error || 'Payment could not be verified.');
+              }
+
+              donationForm.reset();
+              showFeedbackPopup(
+                'Thank You For Your Donation!',
+                `Your generous contribution to Patidar Foundation is confirmed. A digital receipt with 80G tax-exemption details will be emailed to ${donorEmail} shortly.`,
+                { amount: parsedAmount, paymentId: verifyData.paymentId },
+              );
+            } catch (err) {
+              setDonationError(err.message || 'Payment succeeded but verification failed. Please contact us with your payment ID.');
+            } finally {
+              setDonationLoading(false);
+            }
+          },
+          modal: {
+            ondismiss: function () {
+              setDonationLoading(false);
+            },
+          },
+        });
+
+        rzp.on('payment.failed', function (response) {
+          setDonationLoading(false);
+          setDonationError(response?.error?.description || 'Payment failed. Please try again.');
+        });
+
+        rzp.open();
+      } catch (err) {
+        setDonationError(err.message || 'Something went wrong while starting the payment.');
+      } finally {
+        setDonationLoading(false);
+      }
+    });
 
     // 7. AUTO SCROLL ENTRANCE AND REVEAL MOTIONS
     document.addEventListener("DOMContentLoaded", () => {
